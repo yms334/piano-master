@@ -295,7 +295,12 @@ kbd{font-family:var(--mono);font-size:11px;padding:1px 7px;border:1px solid var(
       <small>＋にすると映像が遅れます。音が映像より早く聞こえる場合は＋へ。<span id="set-auto"></span></small>
     </div>
     <div>
-      <label class="field"><input type="checkbox" id="set-fxlow"> 軽量モード（粒子・星のグロー・高解像度描画を減らす）</label>
+      <div class="field">音質レベル <b id="set-ql" class="mono"></b>
+        <button class="btn sm" data-act="ql-reset" title="処理落ちで自動的に下がった音質を戻します">標準に戻す</button></div>
+      <small>処理が追いつかなくなると自動で1段ずつ軽くします（音は抜けません）。<span id="set-voices"></span></small>
+    </div>
+    <div>
+      <label class="field"><input type="checkbox" id="set-fxlow"> 軽量モード（音質レベルを下げ、リバーブ・粒子・高解像度描画を減らし、描画も30fpsに）</label>
       <small>動作が重いときに有効にしてください。</small>
     </div>
   </div></div>
@@ -377,7 +382,7 @@ function el(tag, props, ...kids) {
 const CFG = {
   SCHED_AHEAD: 1.2,      // 実時間で何秒先まで発音を予約するか（非表示タブの1秒タイマーにも耐える）
   SCHED_TICK: 40,        // 予約ループの間隔(ms)
-  MAX_VOICES: 56,        // 同時発音数の上限（超えた分は間引く）
+  MAX_VOICES: 96,        // 同時に鳴る音の上限（超えたら余韻中・小さい音から差し替え）
   END_GAP: 1.2,          // 最後のノート終了からクリアまでの余白(秒)
   KB_H: 130,             // 横鍵盤の高さ
   SIDE_KB_W: 135,        // RIGHT/BALLの判定線x座標（縦鍵盤の奥行き）
@@ -696,20 +701,36 @@ function resetParts(song) {
 /* ════════════════════════════════════════════════════════════
    03  SYNTH — Web Audio 音源（サンプル不要の合成のみ）
    ════════════════════════════════════════════════════════════
-   音の流れ:  各ボイス → [再生セッションbus / live bus] → mix ─┬→ master → compressor → 出力
-                                                              └→ reverb send → convolver ─┘
-   ・AudioContextは1つを使い回す（停止時に作り直さない＝音量が保たれ、再開も速い）
-   ・停止/シークはセッションbusを即フェードして切り離す（予約済みの音を確実に止める）
-   ・同時発音数を CFG.MAX_VOICES に制限して、密集した曲でも音割れ・負荷増を防ぐ */
+   設計の要点（「音が抜けない・進みが遅くならない」ための工夫）
+   ① 1ボイス = 発振器1つ + ゲイン1つ が基本。音色は倍音波形(PeriodicWave)で表現し、
+      フィルタ/LFO/複数発振器は「余裕があるとき(rich)」だけ追加する
+   ② 鳴り終えたボイスは即切断（つなぎっぱなしだとミキサーの合算コストが増え続ける）
+   ③ 同時発音数は「その音の開始時刻に実際に鳴っている数」で数える（先読み予約分は数えない）。
+      上限超過時も新しい音は捨てず、余韻中→小さい音の順に“差し替え”る
+   ④ オーディオ時計が実時間より遅れ始めたら（=処理落ち）音質レベルを自動で1段下げる
+   音の流れ:  ボイス → [再生セッションbus / live bus] → mix ─┬→ master → compressor → 出力
+                                                              └→ reverb send → convolver ─┘ */
 const Synth = (() => {
   let ac = null, master, comp, mix, send, conv, live, bus = null, noise = null;
-  const voices = [];                      // 各ボイスの終了時刻
+  const voices = [];                                // {t0, gate, end, vel, g}
+  const stats = { played: 0, dropped: 0, stolen: 0, peak: 0, rich: 0 };
+
+  /** 音質レベル。数字が大きいほど高音質・高負荷
+   *  3=標準(余裕があればrich音色+リバーブ) 2=軽い音色のみ+リバーブ 1=リバーブなし 0=最軽量 */
+  const QL = { names: ['最軽量', '軽量', '標準', '高音質'], caps: [24, 48, 96, 128], level: 3, onDegrade: null };
+  let lastCount = 0;
 
   /* ── ノード生成ヘルパー ── */
   const G = (v = 1) => { const g = ac.createGain(); g.gain.value = v; return g; };
   const F = (type, f, q = 0.7) => { const b = ac.createBiquadFilter(); b.type = type; b.frequency.value = f; b.Q.value = q; return b; };
   const O = (type, f, t0, t1, cents = 0) => {
     const o = ac.createOscillator(); o.type = type; o.frequency.value = f;
+    if (cents) o.detune.value = cents;
+    o.start(t0); o.stop(Math.max(t1, t0 + 0.01)); return o;
+  };
+  /** 倍音波形つき発振器 */
+  const OW = (wave, f, t0, t1, cents = 0) => {
+    const o = ac.createOscillator(); o.setPeriodicWave(wave); o.frequency.value = f;
     if (cents) o.detune.value = cents;
     o.start(t0); o.stop(Math.max(t1, t0 + 0.01)); return o;
   };
@@ -725,11 +746,11 @@ const Synth = (() => {
     p.exponentialRampToValueAtTime(1e-4, tg + r);
     return tg + r;
   }
-  /** 遅れて深くなるビブラート */
-  function vibrato(oscs, t, end, hz, cents, delay) {
+  /** 遅れて深くなるビブラート（richのときだけ使用） */
+  function vibrato(osc, t, end, hz, cents, delay) {
     const l = O('sine', hz, t, end), g = G(0);
     g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(cents, t + delay + 0.35);
-    l.connect(g); for (const o of oscs) g.connect(o.detune);
+    l.connect(g); g.connect(osc.detune);
   }
   const getNoise = () => {
     if (!noise) {
@@ -744,157 +765,190 @@ const Synth = (() => {
     s.start(t, Math.random() * (b.duration - dur - 0.05)); s.stop(t + dur); return s;
   };
 
-  /* ── 音色 ── 各 build({f,midi,vel,t,dur,out}) は消音時刻を返す */
+  /* ── 倍音波形（振幅配列 → PeriodicWave）。ブラウザが音域ごとに帯域制限するのでエイリアスは出ない ── */
+  const waves = new Map();
+  function wave(key, amps) {
+    let w = waves.get(key);
+    if (!w) {
+      const re = new Float32Array(amps.length + 1), im = new Float32Array(amps.length + 1);
+      amps.forEach((a, i) => { im[i + 1] = a; });
+      w = ac.createPeriodicWave(re, im); waves.set(key, w);
+    }
+    return w;
+  }
+  const harm = (n, p) => Array.from({ length: n }, (_, i) => 1 / Math.pow(i + 1, p));
+  const oddHarm = (n, p) => Array.from({ length: n }, (_, i) => (i % 2 === 0 ? 1 / Math.pow(i + 1, p) : 0.12 / Math.pow(i + 1, p)));
+  const band = m => m < 52 ? 0 : m < 80 ? 1 : 2;       // 低/中/高音域（高いほど倍音を減らして耳に痛くしない）
+  const PIANO = [[1, 0.72, 0.55, 0.4, 0.3, 0.22, 0.15, 0.1, 0.07], [1, 0.5, 0.28, 0.16, 0.09, 0.05, 0.03], [1, 0.25, 0.08, 0.03]];
+  const PLUCK = [[1, 0.85, 0.65, 0.5, 0.36, 0.25, 0.16, 0.1], [1, 0.7, 0.45, 0.28, 0.15, 0.08], [1, 0.4, 0.15, 0.05]];
+
+  /* ── 音色 ── build(o) は {end(消音時刻), g(エンベロープのGain)} を返す。
+        o = {f, midi, vel, t, dur, out, rich, k(音量補正)} */
   const INST = {
-    piano: { label: 'ピアノ', build({ f, midi, vel, t, dur, out }) {
+    piano: { trim: 1.476, label: 'ピアノ', build({ f, midi, vel, t, dur, out, rich, k }) {
       const D = clamp(5 - midi * 0.042, 0.8, 4), g = G(0);
-      const end = adsr(g.gain, t, 0.34 * (0.3 + 0.9 * vel), 0.004, D, 0.0008, Math.min(dur, D), 0.22);
-      const lp = F('lowpass', clamp(f * (4 + vel * 9), 700, 10000), 0.5);
-      lp.frequency.setValueAtTime(lp.frequency.value, t);
-      lp.frequency.exponentialRampToValueAtTime(clamp(f * 2.4, 500, 3500), t + 0.7);
-      O('triangle', f, t, end).connect(lp);
-      link(O('sine', f * 2, t, end, 2), G(0.34), lp);
-      link(O('sine', f * 3.01, t, end), G(0.1), lp);
-      link(lp, g, out); return end;
+      const end = adsr(g.gain, t, k * 0.4 * (0.3 + 0.9 * vel), 0.004, D, 0.0008, Math.min(dur, D), 0.16);
+      OW(wave('pf' + band(midi), PIANO[band(midi)]), f, t, end).connect(g);
+      if (rich) { const b = G(0); b.gain.setValueAtTime(k * 0.12 * vel, t); b.gain.exponentialRampToValueAtTime(1e-4, t + 0.35); link(O('sine', f * 3.01, t, t + 0.4), b, g); }
+      g.connect(out); return { end, g };
     } },
-    epiano: { label: 'エレピ', build({ f, midi, vel, t, dur, out }) {
+    epiano: { trim: 1.355, label: 'エレピ', build({ f, midi, vel, t, dur, out, rich, k }) {
       const D = clamp(3.2 - midi * 0.02, 0.9, 2.4), g = G(0);
-      const end = adsr(g.gain, t, 0.39 * (0.35 + 0.9 * vel), 0.004, D, 0.002, Math.min(dur, D), 0.25);
-      const c = O('sine', f, t, end), g1 = G(0), g2 = G(0);
-      g1.gain.setValueAtTime(f * (0.5 + 2 * vel), t); g1.gain.exponentialRampToValueAtTime(f * 0.18, t + 0.9);
-      g2.gain.setValueAtTime(f * 0.9 * vel + 1, t); g2.gain.exponentialRampToValueAtTime(0.01, t + 0.1);
-      link(O('sine', f, t, end), g1, c.frequency);
-      link(O('sine', f * 14, t, end), g2, c.frequency);
-      link(c, g, out); return end;
+      const end = adsr(g.gain, t, k * 0.39 * (0.35 + 0.9 * vel), 0.004, D, 0.002, Math.min(dur, D), 0.18);
+      OW(wave('ep', [1, 0.35, 0.08, 0.14, 0, 0.05]), f, t, end).connect(g);
+      if (rich) { const b = G(0); b.gain.setValueAtTime(k * 0.1 * vel, t); b.gain.exponentialRampToValueAtTime(1e-4, t + 0.12); link(O('sine', f * 14, t, t + 0.15), b, g); }
+      g.connect(out); return { end, g };
     } },
-    organ: { label: 'オルガン', build({ f, vel, t, dur, out }) {
-      const g = G(0), end = adsr(g.gain, t, 0.13 * (0.4 + 0.8 * vel), 0.012, 0.01, 1, dur, 0.07);
-      for (const [m, a] of [[1, 1], [2, 0.5], [3, 0.28]]) link(O('sine', f * m, t, end), G(a), g);
-      g.connect(out); return end;
+    organ: { trim: 1.626, label: 'オルガン', build({ f, vel, t, dur, out, k }) {
+      const g = G(0), end = adsr(g.gain, t, k * 0.13 * (0.4 + 0.8 * vel), 0.012, 0.01, 1, dur, 0.06);
+      OW(wave('org', [1, 0.55, 0.3, 0.12, 0.06]), f, t, end).connect(g); g.connect(out); return { end, g };
     } },
-    strings: { label: 'ストリングス', build({ f, vel, t, dur, out }) {
-      const g = G(0), end = adsr(g.gain, t, 0.15 * (0.4 + 0.8 * vel), 0.13, 0.25, 0.85, dur, 0.45);
-      const lp = F('lowpass', clamp(f * 3.5 + 900, 1200, 5000), 0.5);
-      O('sawtooth', f, t, end, -8).connect(lp); O('sawtooth', f, t, end, 8).connect(lp);
-      link(lp, g, out); return end;
+    strings: { trim: 1.316, label: 'ストリングス', build({ f, vel, t, dur, out, rich, k }) {
+      const g = G(0), end = adsr(g.gain, t, k * 0.15 * (0.4 + 0.8 * vel), 0.13, 0.25, 0.85, dur, 0.3);
+      const w = wave('str', harm(14, 1.25));
+      OW(w, f, t, end, rich ? -8 : 0).connect(g); if (rich) OW(w, f, t, end, 8).connect(g);
+      g.connect(out); return { end, g };
     } },
-    brass: { label: 'ブラス', build({ f, vel, t, dur, out }) {
-      const g = G(0), end = adsr(g.gain, t, 0.16 * (0.4 + 0.8 * vel), 0.05, 0.16, 0.8, dur, 0.12);
-      const lp = F('lowpass', f * 2, 1.2);
-      lp.frequency.setValueAtTime(clamp(f * 1.6, 300, 4000), t);
-      lp.frequency.exponentialRampToValueAtTime(clamp(f * 6.5, 800, 6000), t + 0.11);
-      lp.frequency.exponentialRampToValueAtTime(clamp(f * 4.2, 600, 4500), t + 0.55);
-      O('sawtooth', f, t, end, -4).connect(lp); O('sawtooth', f, t, end, 4).connect(lp);
-      link(lp, g, out); return end;
+    brass: { trim: 2.348, label: 'ブラス', build({ f, vel, t, dur, out, k }) {
+      const g = G(0), end = adsr(g.gain, t, k * 0.16 * (0.4 + 0.8 * vel), 0.05, 0.16, 0.8, dur, 0.1);
+      OW(wave('brs', [1, 0.9, 0.75, 0.6, 0.5, 0.4, 0.3, 0.22, 0.15, 0.1]), f, t, end).connect(g); g.connect(out); return { end, g };
     } },
-    reed: { label: 'リード(木管)', build({ f, vel, t, dur, out }) {
-      const g = G(0), end = adsr(g.gain, t, 0.2 * (0.4 + 0.8 * vel), 0.045, 0.12, 0.9, dur, 0.09);
-      const lp = F('lowpass', clamp(f * 4.5, 600, 4500), 1.4);
-      const a = O('square', f, t, end), b = O('sawtooth', f, t, end, 6);
-      link(a, G(0.6), lp); link(b, G(0.35), lp); link(lp, g, out);
-      vibrato([a, b], t, end, 5.2, 8, 0.15); return end;
+    reed: { trim: 1.048, label: 'リード(木管)', build({ f, vel, t, dur, out, rich, k }) {
+      const g = G(0), end = adsr(g.gain, t, k * 0.2 * (0.4 + 0.8 * vel), 0.045, 0.12, 0.9, dur, 0.09);
+      const o = OW(wave('reed', oddHarm(12, 0.85)), f, t, end); o.connect(g);
+      if (rich) vibrato(o, t, end, 5.2, 8, 0.15);
+      g.connect(out); return { end, g };
     } },
-    flute: { label: 'フルート', build({ f, vel, t, dur, out }) {
-      const g = G(0), end = adsr(g.gain, t, 0.145 * (0.4 + 0.8 * vel), 0.07, 0.05, 0.92, dur, 0.1);
-      const a = O('sine', f, t, end), b = O('sine', f * 2, t, end);
-      a.connect(g); link(b, G(0.14), g);
-      const ng = G(0); ng.gain.setValueAtTime(0.06 * (0.5 + vel), t); ng.gain.exponentialRampToValueAtTime(0.008, t + 0.15);
-      link(noiseSrc(t, Math.min(end - t, 0.5)), F('bandpass', clamp(f * 3, 1500, 5000), 0.9), ng, g);
-      vibrato([a, b], t, end, 5, 6, 0.25); g.connect(out); return end;
-    } },
-    lead: { label: 'シンセリード', build({ f, vel, t, dur, out }) {
-      const g = G(0), end = adsr(g.gain, t, 0.17 * (0.4 + 0.8 * vel), 0.006, 0.14, 0.75, dur, 0.09);
-      const lp = F('lowpass', clamp(f * 5 + 800, 1000, 7000), 2.5);
-      const a = O('sawtooth', f, t, end), b = O('square', f, t, end, 7);
-      a.connect(lp); link(b, G(0.5), lp); link(lp, g, out);
-      vibrato([a, b], t, end, 5.5, 9, 0.2); return end;
-    } },
-    chip: { label: 'チップチューン', build({ f, vel, t, dur, out }) {
-      const g = G(0), end = adsr(g.gain, t, 0.17 * (0.5 + 0.7 * vel), 0.002, 0.09, 0.6, dur, 0.035);
-      link(O('square', f, t, end), g, out); return end;
-    } },
-    pad: { label: 'パッド', build({ f, vel, t, dur, out }) {
-      const g = G(0), end = adsr(g.gain, t, 0.155 * (0.5 + 0.6 * vel), 0.5, 0.3, 0.85, dur, 0.9);
-      const lp = F('lowpass', clamp(f * 2.5 + 500, 600, 2600), 0.4);
-      O('triangle', f, t, end, -9).connect(lp); O('triangle', f, t, end, 9).connect(lp);
-      link(O('sine', f / 2, t, end), G(0.5), lp); link(lp, g, out); return end;
-    } },
-    pluck: { label: '撥弦(ギター/ハープ)', build({ f, midi, vel, t, dur, out }) {
-      const D = clamp(2.2 - midi * 0.015, 0.5, 1.8), g = G(0);
-      const end = adsr(g.gain, t, 0.42 * (0.35 + 0.9 * vel), 0.003, D, 0.001, Math.min(dur, D), 0.14);
-      const lp = F('lowpass', clamp(f * 10, 900, 9000), 0.8);
-      lp.frequency.setValueAtTime(lp.frequency.value, t);
-      lp.frequency.exponentialRampToValueAtTime(clamp(f * 1.8, 300, 2500), t + 0.4);
-      link(O('sawtooth', f, t, end), G(0.5), lp); O('triangle', f, t, end, 3).connect(lp);
-      link(lp, g, out); return end;
-    } },
-    bass: { label: 'ベース', build({ f, vel, t, dur, out }) {
-      const g = G(0), end = adsr(g.gain, t, 0.2 * (0.4 + 0.8 * vel), 0.008, 0.35, 0.55, dur, 0.09);
-      const lp = F('lowpass', clamp(f * 6, 200, 1500), 0.9);
-      lp.frequency.setValueAtTime(clamp(f * 10, 300, 2500), t);
-      lp.frequency.exponentialRampToValueAtTime(clamp(f * 3, 150, 900), t + 0.25);
-      link(O('sawtooth', f, t, end), G(0.45), lp, g); O('sine', f, t, end).connect(g);
-      g.connect(out); return end;
-    } },
-    mallet: { label: 'マレット(木琴/ビブラフォン)', build({ f, midi, vel, t, dur, out }) {
-      const D = clamp(1.7 - midi * 0.013, 0.35, 1.2), g = G(0);
-      const end = adsr(g.gain, t, 0.52 * (0.4 + 0.8 * vel), 0.002, D, 0.001, Math.min(dur, D), 0.1);
-      const gb = G(0); gb.gain.setValueAtTime(0.35, t); gb.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
-      O('sine', f, t, end).connect(g); link(O('sine', f * 3.98, t, end), gb, g);
-      g.connect(out); return end;
-    } },
-    bell: { label: 'ベル', build({ f, midi, vel, t, out }) {
-      const D = clamp(4 - midi * 0.03, 1.2, 3.4), end = t + D + 0.05;
-      for (const [r, a, df] of [[1, 1, 1], [2.76, 0.45, 0.55], [5.4, 0.25, 0.3], [8.93, 0.12, 0.18]]) {
-        if (f * r > 14000) continue;
-        const gp = G(0);
-        gp.gain.setValueAtTime(1e-4, t); gp.gain.linearRampToValueAtTime(0.36 * (0.4 + 0.8 * vel) * a, t + 0.003);
-        gp.gain.exponentialRampToValueAtTime(1e-4, t + D * df);
-        link(O('sine', f * r, t, end), gp, out);
+    flute: { trim: 1.361, label: 'フルート', build({ f, vel, t, dur, out, rich, k }) {
+      const g = G(0), end = adsr(g.gain, t, k * 0.145 * (0.4 + 0.8 * vel), 0.07, 0.05, 0.92, dur, 0.1);
+      const o = OW(wave('flt', [1, 0.14, 0.04]), f, t, end); o.connect(g);
+      if (rich) {
+        vibrato(o, t, end, 5, 6, 0.25);
+        const ng = G(0); ng.gain.setValueAtTime(0.06 * (0.5 + vel), t); ng.gain.exponentialRampToValueAtTime(0.008, t + 0.15);
+        link(noiseSrc(t, Math.min(end - t, 0.4)), F('bandpass', clamp(f * 3, 1500, 5000), 0.9), ng, g);
       }
-      return end;
+      g.connect(out); return { end, g };
     } },
-    choir: { label: 'コーラス', build({ f, vel, t, dur, out }) {
-      const g = G(0), end = adsr(g.gain, t, 0.42 * (0.4 + 0.8 * vel), 0.28, 0.2, 0.9, dur, 0.5);
-      const s = O('sawtooth', f, t, end);
-      for (const [fr, q, a] of [[800, 5, 1], [1250, 6, 0.6], [2700, 8, 0.25]]) link(s, F('bandpass', fr, q), G(a * 2.2), g);
-      vibrato([s], t, end, 5, 9, 0.3); g.connect(out); return end;
+    lead: { trim: 1.874, label: 'シンセリード', build({ f, vel, t, dur, out, rich, k }) {
+      const g = G(0), end = adsr(g.gain, t, k * 0.17 * (0.4 + 0.8 * vel), 0.006, 0.14, 0.75, dur, 0.08);
+      const o = OW(wave('lead', harm(16, 0.95)), f, t, end); o.connect(g);
+      if (rich) vibrato(o, t, end, 5.5, 9, 0.2);
+      g.connect(out); return { end, g };
+    } },
+    chip: { trim: 1.382, label: 'チップチューン', build({ f, vel, t, dur, out, k }) {
+      const g = G(0), end = adsr(g.gain, t, k * 0.17 * (0.5 + 0.7 * vel), 0.002, 0.09, 0.6, dur, 0.03);
+      link(O('square', f, t, end), g, out); return { end, g };
+    } },
+    pad: { trim: 1.61, label: 'パッド', build({ f, vel, t, dur, out, rich, k }) {
+      const g = G(0), end = adsr(g.gain, t, k * 0.155 * (0.5 + 0.6 * vel), 0.5, 0.3, 0.85, dur, 0.5);
+      const w = wave('pad', [1, 0.4, 0.18, 0.08, 0.04]);
+      OW(w, f, t, end, rich ? -9 : 0).connect(g); if (rich) OW(w, f, t, end, 9).connect(g);
+      g.connect(out); return { end, g };
+    } },
+    pluck: { trim: 1.615, label: '撥弦(ギター/ハープ)', build({ f, midi, vel, t, dur, out, k }) {
+      const D = clamp(2.2 - midi * 0.015, 0.5, 1.8), g = G(0);
+      const end = adsr(g.gain, t, k * 0.42 * (0.35 + 0.9 * vel), 0.003, D, 0.001, Math.min(dur, D), 0.12);
+      OW(wave('plk' + band(midi), PLUCK[band(midi)]), f, t, end).connect(g); g.connect(out); return { end, g };
+    } },
+    bass: { trim: 1.692, label: 'ベース', build({ f, vel, t, dur, out, k }) {
+      const g = G(0), end = adsr(g.gain, t, k * 0.2 * (0.4 + 0.8 * vel), 0.008, 0.35, 0.55, dur, 0.08);
+      OW(wave('bas', [1, 0.6, 0.35, 0.2, 0.1, 0.05]), f, t, end).connect(g); g.connect(out); return { end, g };
+    } },
+    mallet: { trim: 1.538, label: 'マレット(木琴/ビブラフォン)', build({ f, midi, vel, t, dur, out, k }) {
+      const D = clamp(1.7 - midi * 0.013, 0.35, 1.2), g = G(0);
+      const end = adsr(g.gain, t, k * 0.52 * (0.4 + 0.8 * vel), 0.002, D, 0.001, Math.min(dur, D), 0.1);
+      OW(wave('mal', [1, 0, 0, 0.35]), f, t, end).connect(g); g.connect(out); return { end, g };
+    } },
+    bell: { trim: 1.28, label: 'ベル', build({ f, midi, vel, t, out, rich, k }) {
+      const D = clamp(4 - midi * 0.03, 1.2, 3.4), g = G(1); let end = t;
+      const parts = rich ? [[1, 1, 1], [2.76, 0.45, 0.55], [5.4, 0.25, 0.3], [8.93, 0.12, 0.18]] : [[1, 1, 1], [2.76, 0.45, 0.55]];
+      for (const [r, a, df] of parts) {
+        if (f * r > 14000) continue;
+        const stop = t + D * df + 0.05, gp = G(0); end = Math.max(end, stop);
+        gp.gain.setValueAtTime(1e-4, t); gp.gain.linearRampToValueAtTime(k * 0.36 * (0.4 + 0.8 * vel) * a, t + 0.003);
+        gp.gain.exponentialRampToValueAtTime(1e-4, t + D * df);
+        link(O('sine', f * r, t, stop), gp, g);
+      }
+      g.connect(out); return { end, g };
+    } },
+    choir: { trim: 0.821, label: 'コーラス', build({ f, vel, t, dur, out, rich, k }) {
+      const g = G(0), end = adsr(g.gain, t, k * 0.42 * (0.4 + 0.8 * vel), 0.28, 0.2, 0.9, dur, 0.35);
+      const o = OW(wave('cho', [1, 0.8, 0.9, 0.6, 0.4, 0.3, 0.25, 0.2, 0.12, 0.08]), f, t, end); o.connect(g);
+      if (rich) vibrato(o, t, end, 5, 9, 0.3);
+      g.connect(out); return { end, g };
     } },
   };
 
-  /* ── GM ドラム ── */
-  function drumBuild(note, vel, t, out) {
-    const v = 0.4 + vel * 0.6;
+  /* ── GM ドラム。lite=true のとき補助レイヤーを省く ── */
+  function drumBuild(note, vel, t, out, lite) {
+    const v = 0.4 + vel * 0.6, vb = G(1); vb.connect(out);
     const N = (dur, type, freq, q, peak, decay) => {
       const g = G(0); g.gain.setValueAtTime(peak * v, t); g.gain.exponentialRampToValueAtTime(1e-4, t + decay);
-      link(noiseSrc(t, dur), F(type, freq, q), g, out); return t + dur;
+      link(noiseSrc(t, dur), F(type, freq, q), g, vb); return t + dur;
     };
     const T = (f0, f1, tc, peak, decay, type = 'sine') => {
       const o = O(type, f0, t, t + decay + 0.02), g = G(0);
       o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + tc);
       g.gain.setValueAtTime(peak * v, t); g.gain.exponentialRampToValueAtTime(1e-4, t + decay);
-      link(o, g, out); return t + decay + 0.02;
+      link(o, g, vb); return t + decay + 0.02;
     };
     const tom = { 41: 80, 43: 100, 45: 120, 47: 140, 48: 165, 50: 190 };
+    let end;
     switch (note) {
-      case 35: case 36: N(0.03, 'highpass', 2500, 0.7, 0.12, 0.025); return T(170, 45, 0.06, 0.95, 0.42);
-      case 38: case 40: T(210, 150, 0.05, 0.6, 0.14, 'triangle'); return Math.max(N(0.22, 'bandpass', 3200, 0.8, 0.85, 0.18), t + 0.2);
-      case 37: T(480, 280, 0.025, 0.45, 0.08, 'square'); return N(0.06, 'highpass', 5000, 1, 0.28, 0.06);
-      case 39: N(0.03, 'bandpass', 1500, 1.2, 0.5, 0.03); t += 0.012; N(0.03, 'bandpass', 1500, 1.2, 0.5, 0.03); t += 0.012; return N(0.2, 'bandpass', 1500, 1.2, 0.5, 0.16);
-      case 42: case 44: return N(0.07, 'highpass', 8500, 1, 0.6, 0.055);
-      case 46: return N(0.4, 'highpass', 7000, 1, 0.5, 0.34);
-      case 41: case 43: case 45: case 47: case 48: case 50: return Math.max(T(tom[note] * 1.6, tom[note], 0.07, 0.8, 0.3), N(0.08, 'lowpass', 900, 0.5, 0.12, 0.08));
-      case 49: case 52: case 55: case 57: N(0.9, 'highpass', 8000, 0.8, 0.2, 0.8); return N(1.3, 'highpass', 4200, 0.6, 0.38, 1.1);
-      case 51: case 59: T(1100, 1100, 0.01, 0.12, 0.3); return N(0.7, 'bandpass', 6500, 1.6, 0.2, 0.6);
-      case 53: T(2300, 2300, 0.01, 0.2, 0.5); return N(0.5, 'bandpass', 7500, 2, 0.12, 0.4);
-      case 54: return N(0.14, 'highpass', 9500, 1, 0.25, 0.11);
-      case 56: T(560, 540, 0.04, 0.3, 0.45, 'square'); return T(845, 820, 0.04, 0.22, 0.4, 'square');
-      case 60: case 61: case 62: case 63: case 64: case 65: case 66: return T(300 - (note - 60) * 22, 190 - (note - 60) * 14, 0.03, 0.6, 0.2);
-      case 67: case 68: return T(note === 67 ? 900 : 700, note === 67 ? 880 : 690, 0.03, 0.3, 0.3, 'square');
-      case 69: case 70: return N(0.1, 'highpass', 7000, 1, 0.2, 0.09);
-      case 75: case 76: case 77: return T(note === 75 ? 2400 : 1500, note === 75 ? 2300 : 1400, 0.02, 0.4, 0.07);
-      default: return N(0.15, 'highpass', 5000, 0.8, 0.2, 0.12);
+      case 35: case 36: if (!lite) N(0.03, 'highpass', 2500, 0.7, 0.12, 0.025); end = T(170, 45, 0.06, 0.95, lite ? 0.3 : 0.42); break;
+      case 38: case 40: if (!lite) T(210, 150, 0.05, 0.6, 0.14, 'triangle'); end = Math.max(N(0.22, 'bandpass', 3200, 0.8, 0.85, 0.18), t + 0.2); break;
+      case 37: if (!lite) T(480, 280, 0.025, 0.45, 0.08, 'square'); end = N(0.06, 'highpass', 5000, 1, 0.28, 0.06); break;
+      case 39: end = N(lite ? 0.12 : 0.2, 'bandpass', 1500, 1.2, 0.5, lite ? 0.1 : 0.16); break;
+      case 42: case 44: end = N(0.07, 'highpass', 8500, 1, 0.6, 0.055); break;
+      case 46: end = N(lite ? 0.25 : 0.4, 'highpass', 7000, 1, 0.5, lite ? 0.22 : 0.34); break;
+      case 41: case 43: case 45: case 47: case 48: case 50: end = T(tom[note] * 1.6, tom[note], 0.07, 0.8, 0.3); break;
+      case 49: case 52: case 55: case 57: if (!lite) N(0.9, 'highpass', 8000, 0.8, 0.2, 0.8); end = N(lite ? 0.7 : 1.3, 'highpass', 4200, 0.6, 0.38, lite ? 0.6 : 1.1); break;
+      case 51: case 59: if (!lite) T(1100, 1100, 0.01, 0.12, 0.3); end = N(lite ? 0.4 : 0.7, 'bandpass', 6500, 1.6, 0.2, lite ? 0.35 : 0.6); break;
+      case 53: if (!lite) T(2300, 2300, 0.01, 0.2, 0.5); end = N(0.5, 'bandpass', 7500, 2, 0.12, 0.4); break;
+      case 54: end = N(0.14, 'highpass', 9500, 1, 0.25, 0.11); break;
+      case 56: if (!lite) T(560, 540, 0.04, 0.3, 0.45, 'square'); end = T(845, 820, 0.04, 0.22, 0.4, 'square'); break;
+      case 60: case 61: case 62: case 63: case 64: case 65: case 66: end = T(300 - (note - 60) * 22, 190 - (note - 60) * 14, 0.03, 0.6, 0.2); break;
+      case 67: case 68: end = T(note === 67 ? 900 : 700, note === 67 ? 880 : 690, 0.03, 0.3, 0.3, 'square'); break;
+      case 69: case 70: end = N(0.1, 'highpass', 7000, 1, 0.2, 0.09); break;
+      case 75: case 76: case 77: end = T(note === 75 ? 2400 : 1500, note === 75 ? 2300 : 1400, 0.02, 0.4, 0.07); break;
+      default: end = N(0.15, 'highpass', 5000, 0.8, 0.2, 0.12);
     }
+    return { end, g: vb };
+  }
+
+  /* ── ボイス管理 ── */
+  const cap = () => QL.caps[QL.level];
+  /** 鳴り終えたボイスを一覧から外して切断する */
+  function prune(now) {
+    for (let i = voices.length - 1; i >= 0; i--) {
+      const v = voices[i]; if (v.end > now) continue;
+      try { v.g.disconnect(); } catch (e) { }
+      voices.splice(i, 1);
+    }
+  }
+  /** 開始時刻 t の同時発音数を数え、上限なら「余韻中 → 小さい音 → 古い音」の順に差し替える。確保できなければ false */
+  function makeRoom(t, midi) {
+    const now = ac.currentTime; prune(now);
+    let n = 0; for (const v of voices) if (v.t0 <= t && v.end > t) n++;
+    lastCount = n; stats.peak = Math.max(stats.peak, n + 1);
+    if (n < cap()) return true;
+    let victim = null, best = Infinity;
+    for (const v of voices) {
+      if (v.t0 > t || v.end <= t || t - v.t0 < 0.06) continue;            // 鳴り始めたばかりの音は守る
+      const score = v.gate <= t ? v.end - t : 100 + v.vel * 10 - (t - v.t0) * 0.01;
+      if (score < best) { best = score; victim = v; }
+    }
+    if (!victim) { stats.dropped++; stats.lastDrop = midi; return false; }
+    const p = victim.g.gain, ts = Math.max(now, t - 0.003);
+    if (p.cancelAndHoldAtTime) p.cancelAndHoldAtTime(ts); else p.cancelScheduledValues(ts);
+    p.setTargetAtTime(0, ts, 0.01);
+    victim.end = t + 0.05; stats.stolen++;
+    return true;
+  }
+  function spawn(build, t, dur, vel, midi, out) {
+    if (!makeRoom(t, midi)) return;
+    const r = build(out || (bus || live));
+    voices.push({ t0: t, gate: t + dur, end: r.end, vel, g: r.g }); stats.played++;
   }
 
   /* ── グラフ構築 ── */
@@ -909,25 +963,42 @@ const Synth = (() => {
     }
     return buf;
   }
+  const reverbOn = () => S.reverb && QL.level >= 2;
   function build() {
     master = G(S.volume);
     comp = ac.createDynamicsCompressor();
-    comp.threshold.value = -14; comp.knee.value = 14; comp.ratio.value = 5; comp.attack.value = 0.004; comp.release.value = 0.2;
-    master.connect(comp); comp.connect(ac.destination);
+    comp.threshold.value = -10; comp.knee.value = 18; comp.ratio.value = 3; comp.attack.value = 0.008; comp.release.value = 0.25;
+    // 最終段：リミッター＋ソフトクリップ。音数が多くても 1.0 を超えて割れないようにする
+    const lim = ac.createDynamicsCompressor();
+    lim.threshold.value = -3; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.002; lim.release.value = 0.09;
+    const sat = ac.createWaveShaper(), curve = new Float32Array(2048);
+    for (let i = 0; i < curve.length; i++) curve[i] = 0.98 * Math.tanh((i / (curve.length - 1) * 2 - 1) * 1.6) / Math.tanh(1.6);
+    sat.curve = curve;
+    master.connect(comp); comp.connect(lim); lim.connect(sat); sat.connect(ac.destination);
     mix = G(1); mix.connect(master);
-    send = G(S.reverb ? 0.26 : 0); conv = ac.createConvolver(); conv.buffer = makeImpulse(1.7);
+    send = G(reverbOn() ? 0.26 : 0); conv = ac.createConvolver(); conv.buffer = makeImpulse(1.5);
     const wet = G(1); mix.connect(send); send.connect(conv); conv.connect(wet); wet.connect(master);
     live = G(1); live.connect(mix);
-    noise = null; voices.length = 0; bus = null;
+    noise = null; voices.length = 0; bus = null; waves.clear();
+    stats.played = stats.dropped = stats.stolen = stats.peak = stats.rich = 0;
   }
-  const outNode = () => bus || live;
-  const prune = now => { for (let i = voices.length - 1; i >= 0; i--) if (voices[i] <= now) voices.splice(i, 1); };
+
+  /* ── 処理落ちの監視：オーディオ時計が実時間より遅れ続けたら音質を1段下げる ── */
+  let w0 = null, slow = 0;
+  function watch() {
+    if (!ac || ac.state !== 'running' || document.hidden) { w0 = null; slow = 0; return; }
+    const p = performance.now(), c = ac.currentTime;
+    if (!w0) { w0 = { p, c }; return; }
+    const dp = (p - w0.p) / 1000; if (dp < 1) return;
+    const rate = (c - w0.c) / dp; w0 = { p, c };
+    if (rate < 0.94) { if (++slow >= 2) { slow = 0; A.degrade(); } } else slow = 0;
+  }
 
   const A = {
-    ctx: () => ac,
-    /** AudioContextを（初回のみ）作成して再開。ユーザー操作の中で呼ぶこと */
+    ctx: () => ac, stats, QL,
+    /** AudioContextを（初回のみ）作成して再開。ユーザー操作の中で呼ぶこと。再生用途なので遅延は大きめ(playback)＝処理落ちに強い */
     ensure() {
-      if (!ac) { ac = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' }); build(); }
+      if (!ac) { ac = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'playback' }); build(); }
       if (ac.state === 'suspended') ac.resume().catch(() => { });
       return ac;
     },
@@ -939,10 +1010,15 @@ const Synth = (() => {
     presets: () => Object.keys(INST).map(k => ({ key: k, label: INST[k].label })),
     label: k => k === 'drums' ? 'ドラム' : (INST[k] ? INST[k].label : k),
     setVolume(v) { if (master) master.gain.setTargetAtTime(v, ac.currentTime, 0.02); },
-    setReverb(on) { if (send) send.gain.setTargetAtTime(on ? 0.26 : 0, ac.currentTime, 0.05); },
+    setReverb() { if (send) send.gain.setTargetAtTime(reverbOn() ? 0.26 : 0, ac.currentTime, 0.05); },
+    quality: () => QL.level,
+    setQuality(l) { QL.level = clamp(l, 0, 3); A.setReverb(); },
+    /** 1段下げる（処理落ち検知時）。下げた段数をUIへ通知 */
+    degrade() { if (QL.level > 0) { A.setQuality(QL.level - 1); if (QL.onDegrade) QL.onDegrade(QL.level); } },
+    watch,
 
     /** 再生セッション開始（前のセッションは即フェードアウト） */
-    begin() { A.ensure(); A.end(); bus = G(1); bus.connect(mix); return bus; },
+    begin() { A.ensure(); A.end(); bus = G(1); bus.connect(mix); w0 = null; return bus; },
     end() {
       if (!bus) return;
       const b = bus; bus = null; voices.length = 0;
@@ -952,20 +1028,23 @@ const Synth = (() => {
 
     /** 1音を予約。when=AudioContext時刻, dur=鍵を押す長さ(秒) */
     play(key, midi, vel, when, dur, out) {
-      if (!ac) return;
-      const now = ac.currentTime;
-      if (voices.length >= CFG.MAX_VOICES) { prune(now); if (voices.length >= CFG.MAX_VOICES) return; }
-      const inst = INST[key] || INST.piano;
-      voices.push(inst.build({ f: noteHz(midi), midi, vel, t: Math.max(when, now + 0.001), dur: Math.max(dur, 0.04), out: out || outNode() }));
+      if (!ac || vel < 0.02) return;
+      const inst = INST[key] || INST.piano, t = Math.max(when, ac.currentTime + 0.001), d = Math.max(dur, 0.04), f = noteHz(midi);
+      spawn(o => {
+        const rich = QL.level >= 3 && lastCount < 24;           // 余裕があるときだけフィルタ/ビブラート等を足す
+        if (rich) stats.rich++;
+        return inst.build({ f, midi, vel, t, dur: d, out: o, rich, k: inst.trim });
+      }, t, d, vel, midi, out);
     },
     drum(note, vel, when, out) {
-      if (!ac) return;
-      const now = ac.currentTime;
-      if (voices.length >= CFG.MAX_VOICES) { prune(now); if (voices.length >= CFG.MAX_VOICES) return; }
-      voices.push(drumBuild(note, vel, Math.max(when, now + 0.001), out || outNode()));
+      if (!ac || vel < 0.02) return;
+      const t = Math.max(when, ac.currentTime + 0.001);
+      spawn(o => drumBuild(note, vel, t, o, QL.level <= 1), t, 0.05, vel, note, out);
     },
     /** 鍵盤クリック・音色試聴用（再生セッションとは独立） */
     playNow(key, midi, vel = 0.8, dur = 0.5) { A.ensure(); A.play(key, midi, vel, ac.currentTime + 0.005, dur, live); },
+    /** 診断用：いま鳴っている数 */
+    active() { if (!ac) return 0; const now = ac.currentTime; let n = 0; for (const v of voices) if (v.t0 <= now && v.end > now) n++; return n; },
   };
   return A;
 })();
@@ -1513,7 +1592,7 @@ const Ball = (() => {
    ・曲内時刻 = (AC時刻 − 出力遅延 − 音ズレ補正 − 開始時刻) × 速度 + 開始位置
      → 映像を「実際に聞こえている音」に合わせる
    ・終了判定もタイマー側で行うので、タブが裏に回ってもプレイリストが進む */
-const P = { playing: false, offset: 0, startAT: 0, timer: 0, raf: 0, next: 0, last: 0, loopA: null, loopB: null };
+const P = { playing: false, offset: 0, startAT: 0, timer: 0, raf: 0, next: 0, last: 0, lastDraw: 0, loopA: null, loopB: null };
 
 function songTime() {
   if (!P.playing) return P.offset;
@@ -1569,6 +1648,7 @@ function seek(pos) {
 
 function schedTick() {
   if (!P.playing) return;
+  Synth.watch();                                   // 処理落ちを監視（遅れ続けたら音質を自動で1段下げる）
   const ac = Synth.ctx(), now = ac.currentTime, horizon = now + CFG.SCHED_AHEAD, notes = S.notes, parts = S.song.parts;
   while (P.next < notes.length) {
     const n = notes[P.next], when = P.startAT + (n.st - P.offset) / S.speed;
@@ -1588,7 +1668,9 @@ function frame(now) {
   if (!P.playing) return;
   const ct = songTime();
   if (S.mode === 'ball') { const dt = P.last ? Math.min((now - P.last) / 1000, 0.05) : 0; P.last = now; Ball.step(dt, ct); }
-  drawFrame(P.playing ? ct : P.offset); hud(P.playing ? ct : P.offset);
+  if (!(S.fxLow && now - P.lastDraw < 28)) {         // 軽量モードは描画を約30fpsに間引き、音のCPUを優先
+    P.lastDraw = now; drawFrame(P.playing ? ct : P.offset); hud(P.playing ? ct : P.offset);
+  }
   if (P.playing) P.raf = requestAnimationFrame(frame);
 }
 
@@ -1877,6 +1959,13 @@ const UI = {
     $('set-sync').value = S.avMs; $('set-sync-out').textContent = S.avMs + ' ms';
     const lat = Math.round(Synth.latency() * 1000);
     $('set-auto').textContent = Synth.ctx() ? ' 自動補正：約 ' + lat + ' ms（ブラウザ報告値）' : '';
+    const upd = () => {
+      $('set-ql').textContent = Synth.QL.level + ' / 3（' + Synth.QL.names[Synth.QL.level] + '）';
+      const st = Synth.stats;
+      $('set-voices').textContent = ' 同時発音 ' + Synth.active() + '（最大' + st.peak + ' / 上限' + Synth.QL.caps[Synth.QL.level] + '）・差し替え ' + st.stolen + '・間引き ' + st.dropped;
+    };
+    upd(); const iv = setInterval(upd, 500);
+    $('dlg-settings').addEventListener('close', () => clearInterval(iv), { once: true });
     UI.openDlg('dlg-settings');
   },
   needGesture() { toast('音声が有効になっていません。画面をクリックすると再生が始まります', 'err'); },
@@ -1897,9 +1986,10 @@ const ACTIONS = {
   'pl-start': () => { if (PL.items.length) { $('dlg-playlist').close(); PL.go(0); } },
   'pl-shuffle': () => PL.shuffle(), 'pl-clear': () => PL.clear(),
   'ball-retry': () => { for (const d of ['dlg-over', 'dlg-clear']) $(d).close(); seek(0); play(); },
+  'ql-reset': () => { Synth.setQuality(S.fxLow ? 1 : 3); UI.openSettings(); toast('音質レベルを戻しました', 'ok'); },
   'settings-reset': () => {
     Store.clear(); S.reverb = true; S.fxLow = false; S.avMs = 0; setVolume(0.82); setSpeed(1); setLookahead(4);
-    Synth.ctx() && Synth.setReverb(true); sizeCanvases(); UI.openSettings(); toast('設定を初期化しました', 'ok');
+    Synth.setQuality(3); sizeCanvases(); UI.openSettings(); toast('設定を初期化しました', 'ok');
   },
 };
 document.addEventListener('click', e => {
@@ -1921,9 +2011,9 @@ $('speed-sl').addEventListener('input', e => { $('speed-out').textContent = (+e.
 $('speed-sl').addEventListener('change', e => setSpeed(+e.target.value));
 $('look-sl').addEventListener('input', e => setLookahead(+e.target.value));
 $('vol-sl').addEventListener('input', e => setVolume(+e.target.value));
-$('set-reverb').addEventListener('change', e => { S.reverb = e.target.checked; Store.set('reverb', S.reverb); if (Synth.ctx()) Synth.setReverb(S.reverb); });
+$('set-reverb').addEventListener('change', e => { S.reverb = e.target.checked; Store.set('reverb', S.reverb); Synth.setReverb(); });
 $('set-sync').addEventListener('input', e => { S.avMs = +e.target.value; $('set-sync-out').textContent = S.avMs + ' ms'; Store.set('avMs', S.avMs); });
-$('set-fxlow').addEventListener('change', e => { S.fxLow = e.target.checked; Store.set('fxLow', S.fxLow); sizeCanvases(); if (!P.playing) redraw(); });
+$('set-fxlow').addEventListener('change', e => { S.fxLow = e.target.checked; Store.set('fxLow', S.fxLow); Synth.setQuality(S.fxLow ? 1 : 3); sizeCanvases(); if (!P.playing) redraw(); });
 // マウス操作のあとにフォーカスが残ると Space/矢印キーが奪われるので外す
 document.addEventListener('pointerup', e => {
   const t = e.target.closest && e.target.closest('button,input[type=range],input[type=checkbox]');
@@ -2022,6 +2112,8 @@ document.addEventListener('visibilitychange', () => {
   S.reverb = !!Store.get('reverb', true);
   S.fxLow = !!Store.get('fxLow', false);
   S.avMs = clamp(+Store.get('avMs', 0) || 0, -200, 400);
+  Synth.QL.level = S.fxLow ? 1 : 3;
+  Synth.QL.onDegrade = lv => toast('処理が追いつかないため、音質を自動で調整しました（レベル' + lv + '：' + Synth.QL.names[lv] + '）。音は抜けません', 'err');
   $('gap-input').value = Store.get('gap', 2);
   $('loop-chk').checked = !!Store.get('loop', false);
   $('gap-input').addEventListener('change', e => Store.set('gap', +e.target.value));
